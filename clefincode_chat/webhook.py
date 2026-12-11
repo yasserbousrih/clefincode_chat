@@ -16,6 +16,7 @@ from frappe.utils import random_string
 from clefincode_chat.utils.utils import choose_user_to_respond, get_access_token, get_confirm_msg_template, get_msg_template_content, check_template_status, get_access_token_instagram, get_access_token_messenger , get_auth_token_twillio
 from clefincode_chat.api.api_1_3_4.api import create_group, get_profile_id, send, get_profile_full_name, create_channel, get_whatsapp_channel,get_instagram_channel,get_messenger_channel, send_message_confirm_template, process_whatsapp_message, process_instagram_message,process_messenger_message, get_social_config_for_user, remove_group_member, get_last_active_sub_channel,get_telegram_channel
 import urllib.parse
+from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.utils.password import get_decrypted_password
 from requests.auth import HTTPBasicAuth
 
@@ -46,6 +47,8 @@ def handle_change(change):
     value = change.get("value") or {}
     if field == "smb_message_echoes":
         handle_message_echoes(value)
+    elif field in ("account_update", "account_offboarded", "account_reconnected"):
+        handle_account_alert(field, value)
     elif field in ("history", "smb_app_state_sync"):
         # coexistence sync data, already saved in the Webhook Log
         return
@@ -192,6 +195,30 @@ def handle_attachment(file_url, file_name, message_type):
         return f"""<a href="{file_url}" target="_blank" style="color: #027eb5;">{file_name}</a>"""
 
 
+# ==========================================================================================
+ACCOUNT_ALERT_EVENTS = ("PARTNER_REMOVED", "ACCOUNT_OFFBOARDED", "ACCOUNT_DELETED", "PRIMARY_INACTIVITY", "COMPANION_INACTIVITY")
+# ==========================================================================================
+def handle_account_alert(field, value):
+    """Tell the System Managers when Meta disconnects or reconnects a WhatsApp number.
+
+    Events that are not known are ignored, they stay in the Webhook Log."""
+    event = str(value.get("event") or "").upper()
+    number = "".join(c for c in str(value.get("phone_number") or (value.get("metadata") or {}).get("display_phone_number") or "") if c.isalnum() or c in "+ ")[:30]
+    number = number or "a WhatsApp number"
+    if field == "account_reconnected":
+        subject = f"WhatsApp number {number} was reconnected to the API."
+    elif field == "account_offboarded" or event in ACCOUNT_ALERT_EVENTS:
+        reason = "".join(c for c in (event or field) if c.isalnum() or c == "_")[:40]
+        subject = f"WhatsApp number {number} was disconnected from the API ({reason}). Messages will stop until it is reconnected."
+    else:
+        return
+
+    frappe.log_error(title="WhatsApp account alert", message=subject)
+    managers = frappe.get_all("Has Role", filters={"role": "System Manager", "parenttype": "User"}, pluck="parent")
+    # Notification Log looks the users up by email address
+    emails = frappe.get_all("User", filters={"name": ["in", list(set(managers) - {"Guest"})], "enabled": 1, "email": ["is", "set"]}, pluck="email")
+    if emails:
+        enqueue_create_notification(emails, {"type": "Alert", "subject": frappe.utils.escape_html(subject), "email_content": frappe.utils.escape_html(subject)})
 # ==========================================================================================
 def handle_message_echoes(value):
     """Save the messages typed in the WhatsApp Business app (Coexistence) in the chat.
